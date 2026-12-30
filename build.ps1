@@ -1,4 +1,5 @@
 # Run with PowerShell 7 from a checkout on x64 Windows.
+param([string]$OutputDirectory = 'dist')
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 if (Test-Path .tools/cargo/bin/cargo.exe) {
@@ -20,8 +21,11 @@ try {
     $env:RUSTFLAGS = "$previousFlags -C target-feature=+crt-static"
     Invoke-CheckedCargo build --release --locked --target x86_64-pc-windows-msvc
 } finally { $env:RUSTFLAGS = $previousFlags }
-New-Item -ItemType Directory -Force dist | Out-Null
-Copy-Item target/x86_64-pc-windows-msvc/release/filepilot.exe dist/FilePilot.exe -Force
+New-Item -ItemType Directory -Force -Path $OutputDirectory | Out-Null
+$exe = Join-Path $OutputDirectory 'FilePilot.exe'
+$notices = Join-Path $OutputDirectory 'THIRD-PARTY.txt'
+$archive = Join-Path $OutputDirectory 'FilePilot-win-x64.zip'
+Copy-Item target/x86_64-pc-windows-msvc/release/filepilot.exe $exe -Force
 $meta = Invoke-CheckedCargo metadata --format-version 1 --filter-platform x86_64-pc-windows-msvc --locked | ConvertFrom-Json
 $text = [Text.StringBuilder]::new()
 $null = $text.AppendLine("FilePilot dependency notices (including build and test dependencies)")
@@ -38,7 +42,7 @@ foreach ($p in ($meta.packages | Sort-Object name,version)) {
         $null = $text.AppendLine([IO.File]::ReadAllText($file.FullName))
     }
 }
-$text.ToString() | Set-Content dist/THIRD-PARTY.txt -Encoding utf8
+$text.ToString() | Set-Content -LiteralPath $notices -Encoding utf8
 if ($missing) { Write-Warning "No top-level license file, see package license declarations for $($missing -join ', ')" }
-Compress-Archive -Path dist/FilePilot.exe,dist/THIRD-PARTY.txt,LICENSE,README.md,docs/Handbuch.md,docs/Architecture.md,examples/collection -DestinationPath dist/FilePilot-win-x64.zip -Force
-Get-FileHash dist/FilePilot-win-x64.zip
+Compress-Archive -LiteralPath $exe,$notices,LICENSE,README.md,docs/Handbuch.md,docs/Architecture.md,examples/collection -DestinationPath $archive -Force
+Get-FileHash -LiteralPath $archive

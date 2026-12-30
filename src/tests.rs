@@ -207,7 +207,7 @@ fn sensitivity_and_dates() {
             ..Default::default()
         },
     ];
-    similarity(&mut items);
+    similarity(&mut items, &AtomicBool::default());
     let filter = Filter {
         duplicate: 2,
         date: 2,
@@ -339,4 +339,174 @@ fn saved_rules_and_exclusion() {
     assert!(s.safe(&f.path));
     s.vote(&f, 3);
     assert!(s.marked.is_empty());
+}
+
+#[test]
+#[ignore = "release benchmark with generated photo pairs"]
+fn photo_pairs() {
+    let d = tempdir().unwrap();
+    let img = image::RgbImage::from_fn(1920, 1080, |x, y| {
+        image::Rgb([x as u8, y as u8, (x ^ y) as u8])
+    });
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+        .encode_image(&img)
+        .unwrap();
+    for n in 0..100u32 {
+        let mut data = jpeg.clone();
+        data.extend_from_slice(&n.to_le_bytes());
+        for copy in 0..2 {
+            fs::write(d.path().join(format!("{n}-{copy}.jpg")), &data).unwrap()
+        }
+    }
+    for pass in ["cold", "warm"] {
+        let start = std::time::Instant::now();
+        let items = read(vec![d.path().to_owned()]);
+        let g = groups(&items);
+        println!("{pass} photo scan + groups {:?}", start.elapsed());
+        assert_eq!(items.len(), 200);
+        assert_eq!(g.len(), 100)
+    }
+}
+
+#[test]
+fn duplicate_rows_follow_sort_without_exposing_context_to_bulk_actions() {
+    use crate::duplicates::{Grouped, Line, Scope};
+    let files = ["A/one", "B/second", "B/three", "C/four", "A/five"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, path)| Item {
+            path: path.into(),
+            hash: Some([(i % 2) as u8; 32]),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+    let g = groups(&files);
+    let mut visible = vec![3, 4, 1, 2, 0];
+    let view = Grouped::build(&files, &g, &Scope::default(), &mut visible);
+    assert_eq!(view.count, 2);
+    assert_eq!(visible, [3, 1, 4, 2, 0]);
+    assert_eq!(view.positions, [1, 2, 4, 5, 6]);
+    for (n, &row) in view.positions.iter().enumerate() {
+        assert!(
+            matches!(view.lines[row],Line::File{index,position:Some(pos)} if index==visible[n]&&pos==n)
+        );
+    }
+    let scope = Scope {
+        folder: Some("a".into()),
+        ..Default::default()
+    };
+    let view = Grouped::build(&files, &g, &scope, &mut visible);
+    assert_eq!(visible, [4, 0]);
+    assert!(matches!(
+        view.lines[0],
+        Line::Heading {
+            matched: 2,
+            copies: 3,
+            ..
+        }
+    ));
+    assert!(matches!(
+        view.lines[3],
+        Line::File {
+            index: 2,
+            position: None
+        }
+    ));
+    let mut session = Session::default();
+    session.keep.insert(files[2].path.clone());
+    assert_eq!(session.redundant(&files, &g, &visible), [4, 0]);
+    assert_eq!(g[&[0; 32]], vec![0, 2, 4]);
+}
+
+#[test]
+fn duplicate_folder_relations_and_subfolders() {
+    use crate::duplicates::{Grouped, Relation, Scope};
+    let files = [
+        "A/one",
+        "A/two",
+        "A/child/three",
+        "Another/four",
+        "B/five",
+        "B/six",
+    ]
+    .into_iter()
+    .enumerate()
+    .map(|(i, path)| Item {
+        path: path.into(),
+        hash: Some([u8::from(i > 3); 32]),
+        ..Default::default()
+    })
+    .collect::<Vec<_>>();
+    let g = groups(&files);
+    let show = |scope: &Scope| {
+        let mut visible = (0..6).collect::<Vec<_>>();
+        let view = Grouped::build(&files, &g, scope, &mut visible);
+        (visible, view.lines.len())
+    };
+    let mut scope = Scope {
+        relation: Relation::Same,
+        ..Default::default()
+    };
+    assert_eq!(show(&scope).0, [0, 1, 4, 5]);
+    scope.relation = Relation::Across;
+    assert_eq!(show(&scope).0, [0, 1, 2, 3]);
+    scope.folder = Some("A".into());
+    assert_eq!(show(&scope).0, [0, 1, 2]);
+    scope.direct = true;
+    scope.hide_context = true;
+    assert_eq!(show(&scope), (vec![0, 1], 3));
+    scope.outside = true;
+    assert_eq!(show(&scope).0, [2, 3]);
+    scope.direct = false;
+    assert_eq!(show(&scope).0, [3]);
+    scope.pair = true;
+    assert!(show(&scope).0.is_empty());
+    scope.relation = Relation::All;
+    assert_eq!(show(&scope).0, [4, 5]);
+}
+
+#[test]
+fn exact_scan_defers_visual_work_and_reuses_it_later() {
+    let d = tempdir().unwrap();
+    collection(d.path());
+    let mut photos = read(vec![d.path().into()])
+        .into_iter()
+        .filter(|f| f.kind == 0)
+        .collect::<Vec<_>>();
+    assert!(
+        photos
+            .iter()
+            .all(|f| f.visual.is_none() && f.resolution == (500, 320))
+    );
+    compare_photos(&mut photos, &AtomicBool::default());
+    assert!(photos.iter().all(|f| f.visual.is_some()));
+    let again = read(vec![d.path().into()]);
+    assert!(
+        again
+            .iter()
+            .filter(|f| f.kind == 0)
+            .all(|f| f.visual.is_some())
+    );
+    assert_eq!(groups(&again).len(), 2);
+}
+
+#[test]
+fn cached_prefix_is_invalidated_after_file_replacement() {
+    let d = tempdir().unwrap();
+    let a = d.path().join("a.bin");
+    let b = d.path().join("b.bin");
+    fs::write(&a, vec![1u8; 80000]).unwrap();
+    fs::copy(&a, &b).unwrap();
+    let roots = vec![d.path().to_owned()];
+    for _ in 0..2 {
+        let files = read(roots.clone());
+        assert_eq!(groups(&files).len(), 1);
+        assert!(files.iter().all(|f| f.prefix.is_some()))
+    }
+    fs::rename(&b, d.path().join("backup")).unwrap();
+    fs::write(&b, vec![2u8; 80000]).unwrap();
+    let files = read(roots);
+    assert!(files.iter().find(|f| f.path == b).unwrap().hash.is_none());
+    assert_eq!(groups(&files).values().next().unwrap().len(), 2);
 }

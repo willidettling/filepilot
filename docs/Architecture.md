@@ -8,6 +8,14 @@ The scanner walks directories on a worker thread. File identities combine the vo
 
 Photos use EXIF capture dates where available. The image decoder applies orientation and limits decoded dimensions. Selected formats use Windows Imaging Component on the opened file handle. Difference hashes use a 9 × 8 grayscale sample and Hamming distance, with a BK tree search radius of 10. The three thresholds are 2, 6 and 10 differing bits. Scores describe hash agreement. They cannot establish identity. GPUI gets BGRA frames via bounded concurrent decoding and a small FIFO cache. The cache holds up to 96 thumbnails and four large previews. The viewer preloads the next local image.
 
+## Duplicate performance and display
+
+Exact scans read image headers for dimensions and EXIF. Full pixel decoding for perceptual hashes and the BK tree search run on demand in a separate cancellable task. Only the photo subset is copied into that task. The UI maps its indices back to the original scan. Refreshes invalidate outstanding work.
+
+The scanner reuses one hash buffer, skips cache lookups for non-image files with unique sizes, caches prefixes alongside full hashes, and updates only changed cache rows. Each normal file is opened without following replacement reparse points. Its handle identity and stamp are checked before content reads. Cloud placeholders retain a separate availability check.
+
+The duplicate list uses one virtual row per group heading and one per copy. A separate array maps keyboard and selection positions to actual matching rows. The selected sort determines which matching copy introduces each group. Other copies remain available as context, without selection positions. Folder filters never alter group membership in the safety checks.
+
 ## Review boundary
 
 The logical group key is a full BLAKE3 digest. Size buckets and an 8 KiB prefix for files over 64 KiB reduce reads. Cloud recall flags prevent normal local reads. A cached digest helps with discovery only. Automatic selection and final recycling compare the candidate with an unselected independently identified witness byte by byte. The witness stays open without delete or write sharing during the operation. Copy requirements persist across refreshes. If every member is selected, all are blocked.
@@ -22,20 +30,21 @@ Tests use temporary directories. Explicitly opt in to the Shell test only on a W
 
 ```powershell
 cargo test --release synthetic_million -- --nocapture
-cargo test --release large_scan -- --ignored --nocapture
+cargo test --release --locked -- --ignored --nocapture --test-threads=1 large_scan photo_pairs
 cargo test recycle_synthetic -- --ignored
 cargo test samples -- --ignored
 ```
 
 One local run on x64 Windows build 26300 with release optimization level 2 gave the following timings. They are observations, not throughput guarantees.
 
-| Exercise | Elapsed |
-|---|---:|
-| One million size and extension predicates on a reused synthetic record | 10.8 ms |
-| 10,000 five-byte files, ten subdirectories, 5,000 identical pairs, first scan and grouping | 942 ms |
-| Same files and process, repeated scan and grouping | 394 ms |
+| Scan and exact grouping | Before (9e47af0) | Updated |
+|---|---:|---:|
+| 10,000 five-byte files in ten subdirectories, 5,000 identical pairs | 931 ms | 644 ms |
+| Same files, repeated scan | 370 ms | 251 ms |
+| 200 generated 1920 × 1080 JPEGs in 100 identical pairs | 3,206 ms | 67 ms |
+| Same photos, repeated scan | 61 ms | 12 ms |
 
-File generation is outside the measured interval. The first pass starts with no FilePilot index for the directory. OS caches are not flushed. These numbers exclude rendering, sorting in the window, physical cloud hydration and large-image decoding. They do not measure a million resident records or a million actual filesystem entries.
+Both versions ran the same test functions. The photo pairs share an image prefix but have distinct trailing pair IDs, forcing full hashing. File generation is outside the measured interval. The first pass starts with no FilePilot index for the directory. OS caches are not flushed. These timings exclude rendering, interactive sorting and cloud hydration. The old scan also decoded images and compared visual hashes. The updated scan defers that extra work to the Similar filter.
 
 ## APIs consulted
 

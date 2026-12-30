@@ -51,7 +51,7 @@ pub fn cached(c: &Connection, f: &Item) -> Option<Item> {
         .ok()?;
     serde_json::from_str(&data).ok()
 }
-pub fn index(c: &mut Connection, items: &[Item]) -> Result<()> {
+pub fn index<'a>(c: &mut Connection, items: impl Iterator<Item = &'a Item>) -> Result<()> {
     let tx = c.transaction()?;
     {
         let mut q = tx.prepare("REPLACE INTO files VALUES(?,?,?)")?;

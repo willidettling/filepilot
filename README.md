@@ -15,6 +15,16 @@ Extract [the portable ZIP](release/FilePilot-win-x64.zip) and open **FilePilot.e
 
 See the [German handbook](docs/Handbuch.md) and [technical notes](docs/Architecture.md). In the ZIP these documents are beside the executable.
 
+## Duplicate groups
+
+**Duplicates** keeps every set together when you sort by name, size, date, number of copies or folder. Each row shows the full path. Scroll long paths horizontally or use **Copy path**.
+
+- **Same folder** finds copies with another identical file in the same immediate directory. **Across folders** finds sets spanning different directories. A set can qualify for both.
+- **Only here** uses the directory of a displayed copy. **Filter by folder** lets you choose a directory within the scanned collection. Switch between **Inside** and **Outside**, include subfolders, or require **2+ matches** after all filters.
+- Other copies are labeled **For context only**. **Matches only** hides those rows. Select all, range selection, photo review and automatic marking apply only to matching rows. Previous selections stay in Review, even when hidden.
+
+Folder and sort changes reuse the current scan. Visual similarity is computed on demand when the Similar filter is active.
+
 ## Build
 
 Use PowerShell 7, stable x64 MSVC Rust with rustfmt and Clippy, Visual Studio C++ build tools and a Windows SDK. Run `./build.ps1` from this checkout. It checks the locked dependencies, runs the tests, builds with static CRT linkage and generates `dist/FilePilot.exe`, `dist/THIRD-PARTY.txt` and `dist/FilePilot-win-x64.zip`. For development use `cargo run -- "C:\path\to\sample"`. Only absolute directory arguments are accepted.

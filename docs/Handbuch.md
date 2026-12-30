@@ -16,6 +16,17 @@ Entpacken Sie die ZIP-Datei. Öffnen Sie **FilePilot.exe** und klicken Sie auf *
 
 Mehrere Endungen gelten alternativ. Verschiedene Filter gelten gemeinsam. Bei Größen geben Sie MB mit Dezimalpunkt ein, bei Daten Jahr-Monat-Tag, zum Beispiel 2019-12-31. Mit der Rücktaste entfernen Sie ein Zeichen, mit Entf den Feldinhalt. Ein Klick auf einen aktiven Filter mit × entfernt ihn. **Speichern** legt eine nummerierte Suche an. Der Stern lädt sie. **UND** und **ODER** ergänzen die aktuellen Bedingungen um die Grundbedingungen der gespeicherten Suche.
 
+## Duplikate nach Ordner prüfen
+
+Jede Gruppe zeigt die Anzahl der Kopien und die Größe pro Datei. Unter jedem Dateinamen steht der vollständige Pfad. Lange Pfade können Sie waagerecht verschieben oder mit **Pfad kopieren** übernehmen. Mit **Kopien** wechseln Sie die Sortierung, der Pfeil kehrt sie um. Die Gruppe bleibt zusammen.
+
+- **Im selben Ordner** zeigt Dateien mit einer weiteren identischen Kopie im gleichen Verzeichnis. **In verschiedenen Ordnern** zeigt Gruppen mit Kopien in mehreren Verzeichnissen. Eine Gruppe kann beide Bedingungen erfüllen.
+- Klicken Sie neben einer Kopie auf **Nur hier** oder wählen Sie **Ordner filtern …** und einen Ordner aus der eingelesenen Sammlung. Wechseln Sie zwischen **Innerhalb** und **Außerhalb**. Die Schaltfläche für Unterordner schaltet deren Einbeziehung um. Mit **×** entfernen Sie die Ordnerwahl.
+- **Mind. 2 Treffer** verlangt mindestens zwei passende Dateien pro Gruppe nach allen Filtern. Sonst genügt ein Treffer. Weitere Kopien sind mit **Nur zum Vergleich** gekennzeichnet. Mit **Nur Treffer** blenden Sie diese Zeilen aus.
+- **Alle**, Bereichsauswahl und **Kopien vormerken** berücksichtigen nur die Treffer. Bereits vorgemerkte Dateien bleiben in der Auswahl. Kontrollieren Sie diese vor dem Testlauf.
+
+Das Wechseln des Ordnerfilters erfordert keine neue Suche. Die aufwendige Bildähnlichkeit wird erst berechnet, wenn Sie **Ähnlich** auswählen.
+
 ## Fotos in Ruhe prüfen
 
 **Fotos prüfen** öffnet die Bilder aus den aktuellen Treffern. **Behalten** schützt das Bild. **Vormerken** legt es in die Auswahl für später. **Überspringen** lässt die Entscheidung offen.

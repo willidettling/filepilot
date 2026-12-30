@@ -1,5 +1,6 @@
 use crate::{
     db,
+    duplicates::Grouped,
     model::*,
     operations::{self, Action, Job},
     platform, scan,
@@ -47,6 +48,7 @@ pub enum Pick {
     Prefer,
     Include,
     Exclude,
+    DuplicateFolder,
     Copy,
     Move,
     ByDate,
@@ -65,6 +67,9 @@ pub struct Pilot {
     pub forward: Vec<Page>,
     pub items: Vec<Item>,
     pub groups: Groups,
+    pub grouped: Grouped,
+    pub similarity_ready: bool,
+    pub visual_task: Option<Arc<AtomicBool>>,
     pub lookup: HashMap<PathBuf, usize>,
     pub visible: Vec<usize>,
     pub total: u64,
@@ -127,6 +132,9 @@ impl Pilot {
             forward: vec![],
             items: vec![],
             groups: Groups::new(),
+            grouped: Grouped::default(),
+            similarity_ready: false,
+            visual_task: None,
             lookup: HashMap::new(),
             visible: vec![],
             total: 0,
@@ -214,6 +222,7 @@ impl Pilot {
     }
     pub fn refresh(&mut self) {
         self.anchor = None;
+        self.grouped = Grouped::default();
         self.visible = self
             .items
             .iter()
@@ -235,6 +244,17 @@ impl Pilot {
             2 => self
                 .visible
                 .sort_unstable_by_key(|&i| std::cmp::Reverse(items[i].stamp.modified)),
+            3 if self.is_grouped() => self.visible.sort_by_cached_key(|&i| {
+                (
+                    std::cmp::Reverse(
+                        items[i]
+                            .hash
+                            .and_then(|h| self.groups.get(&h))
+                            .map_or(0, Vec::len),
+                    ),
+                    &items[i].path,
+                )
+            }),
             3 => self.visible.sort_unstable_by_key(|&i| items[i].hash),
             4 => self
                 .visible
@@ -246,20 +266,25 @@ impl Pilot {
         if self.reverse {
             self.visible.reverse()
         }
+        if self.is_grouped() {
+            self.grouped =
+                Grouped::build(items, &self.groups, &self.s.filter.scope, &mut self.visible);
+            if self.current.is_some_and(|i| !self.visible.contains(&i)) {
+                self.current = None;
+            }
+        }
         self.total = self.visible.iter().map(|&i| items[i].stamp.size).sum();
         self.totals()
     }
     pub fn totals(&mut self) {
+        if self.s.marked.is_empty() {
+            self.chosen = 0;
+            self.recover = 0;
+            return;
+        }
         self.chosen = self.s.marked.values().map(|(st, _)| st.size).sum();
-        let remaining: HashSet<_> = self
-            .groups
-            .iter()
-            .filter(|(_, v)| {
-                v.iter()
-                    .any(|&i| !self.s.marked.contains_key(&self.items[i].path))
-            })
-            .map(|(h, _)| *h)
-            .collect();
+        // Only inspect the groups touched by the selection.
+        let mut remaining = HashMap::new();
         self.recover = self
             .s
             .marked
@@ -272,7 +297,15 @@ impl Pilot {
                     && f.stamp.links == 1
                     && !self.s.safe(&f.path)
                     && (!self.s.needs_copy.contains(&f.path)
-                        || f.hash.is_some_and(|h| remaining.contains(&h)))
+                        || f.hash.is_some_and(|h| {
+                            *remaining.entry(h).or_insert_with(|| {
+                                self.groups.get(&h).is_some_and(|group| {
+                                    group
+                                        .iter()
+                                        .any(|&i| !self.s.marked.contains_key(&self.items[i].path))
+                                })
+                            })
+                        }))
             })
             .map(|f| f.allocated)
             .sum();
@@ -312,6 +345,7 @@ impl Pilot {
                         Pick::Add => a.add(paths, cx),
                         Pick::Include => a.s.filter.under.push(p),
                         Pick::Exclude => a.s.filter.outside.push(p),
+                        Pick::DuplicateFolder => a.s.filter.scope.folder = Some(p),
                         Pick::Protect => {
                             a.s.marked.retain(|k, _| !within(k, &p));
                             a.s.protected.insert(p);
@@ -340,6 +374,9 @@ impl Pilot {
         .detach()
     }
     pub fn start(&mut self, cx: &mut Cx) {
+        self.stop_visual();
+        self.similarity_ready = false;
+        self.grouped = Grouped::default();
         self.cancel.store(true, Ordering::Relaxed);
         self.cancel = Arc::default();
         let cancel = self.cancel.clone();
@@ -394,6 +431,13 @@ impl Pilot {
                                     a.items.len()
                                 )
                             }
+                            scan::Update::Hashing(n) => {
+                                a.status = format!(
+                                    "{} {n} / {}",
+                                    a.t("Prüfe Inhalte", "Checking contents"),
+                                    a.items.len()
+                                )
+                            }
                             scan::Update::Done(v, n) => {
                                 a.items = v;
                                 a.busy = false;
@@ -433,6 +477,58 @@ impl Pilot {
                     break;
                 }
             }
+        })
+        .detach()
+    }
+    pub fn is_grouped(&self) -> bool {
+        self.page == Page::Files && self.s.filter.duplicate == 1 && !self.busy
+    }
+    fn stop_visual(&mut self) {
+        if let Some(cancel) = self.visual_task.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+    }
+    pub fn update_similarity(&mut self, cx: &mut Cx) {
+        let filter = &self.s.filter;
+        let wanted = self.page == Page::Files
+            && (filter.duplicate == 2 || filter.clauses.iter().any(|(_, f)| f.duplicate == 2));
+        if !wanted {
+            self.stop_visual();
+            return;
+        }
+        if self.busy || self.similarity_ready || self.visual_task.is_some() || self.items.is_empty()
+        {
+            return;
+        }
+        let (indices, mut photos): (Vec<_>, Vec<_>) = self
+            .items
+            .iter()
+            .enumerate()
+            .filter(|(_, f)| f.kind == 0 && !f.folder && !f.stamp.remote())
+            .map(|(i, f)| (i, f.clone()))
+            .unzip();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.visual_task = Some(cancel.clone());
+        let worker = cancel.clone();
+        let task = cx.background_executor().spawn(async move {
+            scan::compare_photos(&mut photos, &worker);
+            photos
+        });
+        cx.spawn(async move |this, cx| {
+            let photos = task.await;
+            let _ = this.update(cx, |a, cx| {
+                if cancel.load(Ordering::Relaxed) {
+                    return;
+                }
+                for (photo, &i) in photos.into_iter().zip(&indices) {
+                    a.items[i].visual = photo.visual;
+                    a.items[i].similar = photo.similar.map(|(j, d)| (indices[j], d));
+                }
+                a.visual_task = None;
+                a.similarity_ready = true;
+                a.refresh();
+                cx.notify()
+            });
         })
         .detach()
     }

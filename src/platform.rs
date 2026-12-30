@@ -2,10 +2,7 @@ use crate::model::Stamp;
 use anyhow::{Result, ensure};
 use std::{
     fs::File,
-    os::windows::{
-        fs::{MetadataExt, OpenOptionsExt},
-        io::AsRawHandle,
-    },
+    os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Path, PathBuf},
 };
 use windows::{
@@ -75,7 +72,6 @@ pub fn inspect(p: &Path) -> Result<(Stamp, u64)> {
     describe(&f)
 }
 pub fn describe(f: &File) -> Result<(Stamp, u64)> {
-    let m = f.metadata()?;
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     let mut standard = FILE_STANDARD_INFO::default();
     let mut tag = FILE_ATTRIBUTE_TAG_INFO::default();
@@ -89,7 +85,7 @@ pub fn describe(f: &File) -> Result<(Stamp, u64)> {
             (&raw mut standard).cast(),
             size_of_val(&standard) as u32,
         )?;
-        if m.file_attributes() & 0x400 != 0 {
+        if info.dwFileAttributes & 0x400 != 0 {
             GetFileInformationByHandleEx(
                 h,
                 FileAttributeTagInfo,
@@ -104,25 +100,32 @@ pub fn describe(f: &File) -> Result<(Stamp, u64)> {
                 info.dwVolumeSerialNumber,
                 (info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64,
             ),
-            size: m.len(),
-            modified: m.last_write_time(),
-            created: m.creation_time(),
+            size: standard.EndOfFile as u64,
+            modified: (u64::from(info.ftLastWriteTime.dwHighDateTime) << 32)
+                | u64::from(info.ftLastWriteTime.dwLowDateTime),
+            created: (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+                | u64::from(info.ftCreationTime.dwLowDateTime),
             links: info.nNumberOfLinks,
-            attrs: m.file_attributes(),
+            attrs: info.dwFileAttributes,
             tag: tag.ReparseTag,
         },
         standard.AllocationSize.max(0) as u64,
     ))
 }
 pub fn local(p: &Path, s: &Stamp) -> Result<File> {
-    ensure!(
-        !s.remote() && !s.unsafe_link() && inspect(p)?.0 == *s,
-        "changed or unavailable"
-    );
+    ensure!(!s.remote() && !s.unsafe_link(), "unavailable");
+    // For ordinary files open the entry itself and verify the handle before any
+    // read. A replacement symlink/placeholder must never be followed here.
+    let mut flags = FILE_FLAG_OPEN_NO_RECALL.0;
+    if s.cloud() {
+        ensure!(inspect(p)?.0 == *s, "changed");
+    } else {
+        flags |= FILE_FLAG_OPEN_REPARSE_POINT.0;
+    }
     let f = File::options()
         .read(true)
         .share_mode(FILE_SHARE_READ.0)
-        .custom_flags(FILE_FLAG_OPEN_NO_RECALL.0)
+        .custom_flags(flags)
         .open(p)?;
     ensure!(describe(&f)?.0 == *s, "changed");
     Ok(f)
@@ -210,7 +213,10 @@ pub fn recycle(p: &Path, stamp: &Stamp) -> Result<()> {
 }
 
 /// Decode through the installed Windows codecs, using the same validated non-recalling handle.
-pub fn wic(f: &File) -> Result<image::DynamicImage> {
+pub fn wic<T>(
+    f: &File,
+    read: impl FnOnce(&windows::Win32::Graphics::Imaging::IWICBitmapFrameDecode, u32, u32) -> Result<T>,
+) -> Result<T> {
     use windows::Win32::Graphics::Imaging::*;
     // COM interfaces drop before uninitialization. The pixel buffer is bounded and
     // CopyPixels receives both its stride and slice length.
@@ -231,16 +237,25 @@ pub fn wic(f: &File) -> Result<image::DynamicImage> {
                 w > 0 && h > 0 && u64::from(w) * u64::from(h) <= 64000000,
                 "unsupported dimensions"
             );
-            let converter = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, &frame)?;
-            let mut pixels = image::RgbaImage::new(w, h);
-            converter.CopyPixels(std::ptr::null(), w * 4, pixels.as_mut())?;
-            Ok(image::DynamicImage::ImageRgba8(pixels))
+            read(&frame, w, h)
         })();
         if initialized {
             CoUninitialize()
         }
         result
     }
+}
+pub fn wic_decode(file: &File) -> Result<image::DynamicImage> {
+    use windows::Win32::Graphics::Imaging::*;
+    wic(file, |frame, w, h| {
+        let mut pixels = image::RgbaImage::new(w, h);
+        // wic already checked dimensions. The converter writes RGBA into the owned slice.
+        unsafe {
+            let converter = WICConvertBitmapSource(&GUID_WICPixelFormat32bppRGBA, frame)?;
+            converter.CopyPixels(std::ptr::null(), w * 4, pixels.as_mut())?;
+        }
+        Ok(image::DynamicImage::ImageRgba8(pixels))
+    })
 }
 pub fn sync_status(stamp: &Stamp) -> Option<bool> {
     if !stamp.cloud() {

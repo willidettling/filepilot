@@ -451,7 +451,8 @@ impl Pilot {
                         pos.map_or(0, |x| (x + 1).min(self.visible.len() - 1))
                     };
                     self.current = Some(self.visible[n]);
-                    self.scroll.scroll_to_item(n, ScrollStrategy::Nearest);
+                    let line = self.grouped.positions.get(n).copied().unwrap_or(n);
+                    self.scroll.scroll_to_item(line, ScrollStrategy::Nearest);
                 }
                 "space" if matches!(self.page, Page::Files | Page::Review) => {
                     if let Some(n) = self.visible.iter().position(|&i| Some(i) == self.current) {

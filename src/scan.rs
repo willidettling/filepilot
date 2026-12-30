@@ -4,7 +4,7 @@ use image::{DynamicImage, ImageDecoder, ImageReader};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File},
-    io::{BufReader, Read},
+    io::{BufReader, Read, Seek},
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -12,15 +12,18 @@ use std::{
 pub enum Update {
     Batch(Vec<Item>),
     Progress(usize),
+    Hashing(usize),
     Done(Vec<Item>, usize),
     Changed,
 }
 pub fn digest(file: &mut File, cancel: &AtomicBool) -> Result<[u8; 32]> {
+    digest_buffered(file, cancel, &mut vec![0; 256 * 1024])
+}
+fn digest_buffered(file: &mut File, cancel: &AtomicBool, buf: &mut [u8]) -> Result<[u8; 32]> {
     let mut h = blake3::Hasher::new();
-    let mut buf = vec![0; 256 * 1024];
     loop {
         ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-        let n = file.read(&mut buf)?;
+        let n = file.read(buf)?;
         if n == 0 {
             break;
         }
@@ -28,13 +31,16 @@ pub fn digest(file: &mut File, cancel: &AtomicBool) -> Result<[u8; 32]> {
     }
     Ok(*h.finalize().as_bytes())
 }
-pub fn decode(f: &Item) -> Result<DynamicImage> {
-    let file = local(&f.path, &f.stamp)?;
-    if matches!(
+fn system_codec(f: &Item) -> bool {
+    matches!(
         f.ext.as_str(),
         "heic" | "heif" | "avif" | "raw" | "dng" | "cr2" | "cr3" | "arw" | "nef"
-    ) {
-        return wic(&file);
+    )
+}
+pub fn decode(f: &Item) -> Result<DynamicImage> {
+    let file = local(&f.path, &f.stamp)?;
+    if system_codec(f) {
+        return wic_decode(&file);
     }
     let mut decoder = ImageReader::new(BufReader::new(file))
         .with_guessed_format()?
@@ -51,7 +57,7 @@ pub fn decode(f: &Item) -> Result<DynamicImage> {
     }
     Ok(img)
 }
-fn analyze(f: &mut Item) -> Result<()> {
+fn photo_headers(f: &mut Item) -> Result<()> {
     let mut reader = BufReader::new(local(&f.path, &f.stamp)?);
     if let Ok(ex) = exif::Reader::new().read_from_container(&mut reader)
         && let Some(field) = ex.get_field(exif::Tag::DateTimeOriginal, exif::In::PRIMARY)
@@ -63,8 +69,24 @@ fn analyze(f: &mut Item) -> Result<()> {
     if chrono::NaiveDate::parse_from_str(&f.taken, "%Y-%m-%d").is_err() {
         f.taken.clear()
     }
+    reader.rewind()?;
+    f.resolution = if system_codec(f) {
+        wic(reader.get_ref(), |_, w, h| Ok((w, h)))?
+    } else {
+        let mut decoder = ImageReader::new(reader)
+            .with_guessed_format()?
+            .into_decoder()?;
+        let (w, h) = decoder.dimensions();
+        if decoder.orientation().is_ok_and(|o| o.to_exif() >= 5) {
+            (h, w)
+        } else {
+            (w, h)
+        }
+    };
+    Ok(())
+}
+fn analyze(f: &mut Item) -> Result<()> {
     let img = decode(f)?;
-    f.resolution = (img.width(), img.height());
     let tiny = img
         .resize_exact(9, 8, image::imageops::FilterType::Triangle)
         .to_luma8();
@@ -84,9 +106,12 @@ struct Node {
     index: usize,
     children: HashMap<u32, usize>,
 }
-pub fn similarity(items: &mut [Item]) {
+pub fn similarity(items: &mut [Item], cancel: &AtomicBool) {
     let mut nodes: Vec<Node> = vec![];
     for i in 0..items.len() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
         let Some(bits) = items[i].visual else {
             continue;
         };
@@ -96,7 +121,7 @@ pub fn similarity(items: &mut [Item]) {
                 let node = &nodes[n];
                 let d = (bits ^ node.bits).count_ones();
                 let j = node.index;
-                if d <= 10 && items[i].hash != items[j].hash {
+                if d <= 10 && (items[i].hash.is_none() || items[i].hash != items[j].hash) {
                     for (a, b) in [(i, j), (j, i)] {
                         if items[a].similar.is_none_or(|(_, old)| d < old) {
                             items[a].similar = Some((b, d))
@@ -137,7 +162,7 @@ pub fn similarity(items: &mut [Item]) {
 pub fn scan(roots: Vec<PathBuf>, cancel: &AtomicBool, send: impl Fn(Update)) {
     let mut items = vec![];
     let mut errors = 0;
-    let mut stack = roots;
+    let mut stack: Vec<_> = roots.into_iter().filter(|root| !system(root)).collect();
     let mut seen = HashSet::new();
     let accounts = accounts();
     let mut sent = 0;
@@ -145,7 +170,7 @@ pub fn scan(roots: Vec<PathBuf>, cancel: &AtomicBool, send: impl Fn(Update)) {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        if system(&path) || path.to_str().is_none() {
+        if path.to_str().is_none() {
             continue;
         }
         let Ok((stamp, allocated)) = inspect(&path) else {
@@ -161,6 +186,9 @@ pub fn scan(roots: Vec<PathBuf>, cancel: &AtomicBool, send: impl Fn(Update)) {
         }
         let folder = stamp.attrs & 16 != 0;
         if folder {
+            if system(&path) {
+                continue;
+            }
             if stamp.remote() && !stamp.cloud() {
                 errors += 1;
                 continue;
@@ -220,84 +248,126 @@ pub fn scan(roots: Vec<PathBuf>, cancel: &AtomicBool, send: impl Fn(Update)) {
         }
     }
     let mut prefixes = HashMap::new();
+    let mut dirty = vec![false; items.len()];
+    let mut buffer = vec![0; 256 * 1024];
     for (i, f) in items.iter_mut().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        if i % 256 == 0 {
+        if i % 1024 == 0 {
             send(Update::Progress(i))
         }
         if f.folder || f.stamp.remote() {
+            continue;
+        }
+        f.unique = true;
+        let candidate = sizes[&f.stamp.size] > 1;
+        // No database query or content read for a unique-size non-photo.
+        if !candidate && f.kind != 0 {
             continue;
         }
         if let Some(old) = cache.as_ref().and_then(|c| db::cached(c, f)) {
             f.visual = old.visual;
             f.taken = old.taken;
             f.resolution = old.resolution;
-            f.hash = old.hash;
-        } else if f.kind == 0 && analyze(f).is_err() {
-            errors += 1
+            if candidate {
+                f.hash = old.hash;
+                f.prefix = old.prefix;
+            }
+        } else if f.kind == 0 {
+            if photo_headers(f).is_err() {
+                errors += 1
+            } else {
+                dirty[i] = true
+            }
         }
-        f.unique = true;
-        if sizes[&f.stamp.size] > 1 {
-            let mut block = [0; 8192];
-            if f.stamp.size > 65536
-                && local(&f.path, &f.stamp)
-                    .and_then(|mut file| Ok(file.read_exact(&mut block)?))
-                    .is_err()
+        if !candidate {
+            continue;
+        }
+        if f.stamp.size > 65536 && f.prefix.is_none() {
+            let block = &mut buffer[..8192];
+            if local(&f.path, &f.stamp)
+                .and_then(|mut file| Ok(file.read_exact(block)?))
+                .is_err()
             {
                 errors += 1;
                 f.unique = false;
                 f.hash = None;
                 continue;
             }
-            prefixes
-                .entry((
-                    f.stamp.size,
-                    if f.stamp.size > 65536 {
-                        Some(blake3::hash(&block))
-                    } else {
-                        None
-                    },
-                ))
-                .or_insert_with(Vec::new)
-                .push(i);
-        } else {
-            f.hash = None;
+            f.prefix = Some(*blake3::hash(block).as_bytes());
+            dirty[i] = true;
+        }
+        if let Some(prefix) = f.prefix {
+            *prefixes.entry((f.stamp.size, prefix)).or_insert(0usize) += 1;
         }
     }
-    for indices in prefixes.values() {
-        for &i in indices {
-            if cancel.load(Ordering::Relaxed) {
-                return;
+    // Walk in directory order rather than seeking between random hash buckets.
+    let mut progress = std::time::Instant::now();
+    for (i, f) in items.iter_mut().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if !f.unique
+            || sizes[&f.stamp.size] < 2
+            || f.prefix
+                .is_some_and(|prefix| prefixes[&(f.stamp.size, prefix)] < 2)
+        {
+            continue;
+        }
+        if f.hash.is_none() {
+            if progress.elapsed().as_millis() >= 250 {
+                send(Update::Hashing(i));
+                progress = std::time::Instant::now();
             }
-            let f = &mut items[i];
-            if indices.len() == 1 {
-                f.hash = None;
-                continue;
-            }
+            f.hash = local(&f.path, &f.stamp)
+                .and_then(|mut file| digest_buffered(&mut file, cancel, &mut buffer))
+                .ok();
             if f.hash.is_none() {
-                f.hash = local(&f.path, &f.stamp)
-                    .and_then(|mut file| digest(&mut file, cancel))
-                    .ok();
-                if f.hash.is_none() {
-                    f.unique = false;
-                    errors += 1
-                }
+                f.unique = false;
+                errors += 1
+            } else {
+                dirty[i] = true
             }
         }
     }
-    if cancel.load(Ordering::Relaxed) {
-        return;
-    }
-    similarity(&mut items);
     if cancel.load(Ordering::Relaxed) {
         return;
     }
     if let Some(ref mut c) = cache
-        && db::index(c, &items).is_err()
+        && dirty.iter().any(|changed| *changed)
+        && db::index(
+            c,
+            items
+                .iter()
+                .zip(dirty)
+                .filter_map(|(f, changed)| changed.then_some(f)),
+        )
+        .is_err()
     {
         errors += 1
     }
     send(Update::Done(items, errors))
+}
+
+/// Only run after a visual similarity search is requested. Indices in this
+/// worker refer to the photo subset until the caller maps them back.
+pub fn compare_photos(photos: &mut [Item], cancel: &AtomicBool) {
+    let mut changed = Vec::new();
+    for f in photos.iter_mut() {
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if f.visual.is_none() && analyze(f).is_ok() {
+            changed.push(&*f)
+        }
+    }
+    if !changed.is_empty()
+        && let Ok(mut c) = db::open()
+    {
+        let _ = db::index(&mut c, changed.into_iter());
+    }
+    if !cancel.load(Ordering::Relaxed) {
+        similarity(photos, cancel)
+    }
 }

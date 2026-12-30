@@ -62,6 +62,8 @@ pub struct Item {
     pub visual: Option<u64>,
     pub similar: Option<(usize, u32)>,
     pub hash: Option<[u8; 32]>,
+    #[serde(default)]
+    pub prefix: Option<[u8; 32]>,
     pub cloud: bool,
     #[serde(default)]
     pub unique: bool,
@@ -130,6 +132,7 @@ pub struct Filter {
     pub under: Vec<PathBuf>,
     pub outside: Vec<PathBuf>,
     pub duplicate: usize,
+    pub scope: crate::duplicates::Scope,
     pub availability: usize,
     pub decision: usize,
     pub orientation: usize,

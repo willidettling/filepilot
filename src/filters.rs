@@ -271,6 +271,7 @@ impl Pilot {
             d = d.child(r.id("filter-panel").max_h(px(190.)).overflow_y_scroll());
         }
         if f.duplicate == 1 && !self.busy {
+            d = d.child(self.scope_controls(cx));
             let rule = [
                 self.t("Älteste behalten", "Keep oldest"),
                 self.t("Neueste behalten", "Keep newest"),

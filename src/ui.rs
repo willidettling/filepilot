@@ -750,15 +750,25 @@ impl Pilot {
             d = d
                 .child(format!(
                     "{} / {} {}  ·  ≈ {}",
-                    g.iter()
-                        .filter(|&&j| if self.page == Page::Review {
-                            self.s.marked.contains_key(&self.items[j].path)
-                        } else {
-                            self.s.filter.matches(&self.items[j], &self.groups, &self.s)
-                        })
-                        .count(),
+                    if self.is_grouped() {
+                        let hash = f.hash;
+                        self.visible
+                            .iter()
+                            .filter(|&&j| self.items[j].hash == hash)
+                            .count()
+                    } else {
+                        g.iter()
+                            .filter(|&&j| {
+                                if self.page == Page::Review {
+                                    self.s.marked.contains_key(&self.items[j].path)
+                                } else {
+                                    self.s.filter.matches(&self.items[j], &self.groups, &self.s)
+                                }
+                            })
+                            .count()
+                    },
                     g.len(),
-                    self.t("sichtbar", "visible"),
+                    self.t("Treffer", "matches"),
                     bytes(free)
                 ))
                 .child(self.t(
@@ -782,7 +792,14 @@ impl Pilot {
                         self.t("Kürzester Name", "Shortest name"),
                     ][self.s.rule]
                 });
-            for &j in g {
+            for &j in g
+                .iter()
+                .take(if self.is_grouped() && !self.s.filter.scope.hide_context {
+                    0
+                } else {
+                    g.len()
+                })
+            {
                 d = d.child(self.btn(
                     cx,
                     self.items[j].path.display().to_string(),
@@ -816,7 +833,18 @@ impl Pilot {
         } else {
             d = d.child(self.chips(cx))
         }
-        let count = format!("{}  ·  {}", self.visible.len(), bytes(self.total));
+        let grouped = self.is_grouped();
+        let mut count = format!("{}  ·  {}", self.visible.len(), bytes(self.total));
+        if grouped {
+            count = format!(
+                "{} {}   ·   {} {}   ·   {}",
+                self.grouped.count,
+                self.t("Gruppen", "groups"),
+                self.visible.len(),
+                self.t("Treffer", "matches"),
+                bytes(self.total)
+            );
+        }
         let mut r = row()
             .flex_wrap()
             .child(div().font_weight(FontWeight::SEMIBOLD).child(count))
@@ -826,7 +854,11 @@ impl Pilot {
                     self.t("Name", "Name"),
                     self.t("Größe", "Size"),
                     self.t("Datum", "Date"),
-                    self.t("Gruppen", "Groups"),
+                    if grouped {
+                        self.t("Kopien", "Copies")
+                    } else {
+                        self.t("Gruppen", "Groups")
+                    },
                     self.t("Ordner", "Folder"),
                 ][self.sort],
                 0,
@@ -854,12 +886,14 @@ impl Pilot {
             r = r
                 .child(self.btn(
                     cx,
-                    if self.grid {
+                    if grouped {
+                        self.t("Vorschau", "Previews")
+                    } else if self.grid {
                         self.t("Liste", "List")
                     } else {
                         self.t("Raster", "Grid")
                     },
-                    0,
+                    if grouped && self.grid { ACCENT } else { 0 },
                     |a, _, _| a.grid = !a.grid,
                 ))
                 .child(self.btn(cx, self.t("Alle", "All"), 0, |a, _, _| a.bulk(false)))
@@ -892,11 +926,18 @@ impl Pilot {
             1
         };
         let list = uniform_list(
-            "files",
-            self.visible.len().div_ceil(cols),
+            if grouped { "duplicate-groups" } else { "files" },
+            if grouped {
+                self.grouped.lines.len()
+            } else {
+                self.visible.len().div_ceil(cols)
+            },
             cx.processor(move |a, range: std::ops::Range<usize>, _, cx| {
                 range
                     .map(|k| {
+                        if grouped {
+                            return a.duplicate_line(k, width, cx);
+                        }
                         let mut r = row().w_full().items_start();
                         for n in k * cols..((k + 1) * cols).min(a.visible.len()) {
                             r = r.child(
@@ -923,7 +964,7 @@ impl Pilot {
         {
             body = body.child(self.panel(i, cx).id("detail").h_full().overflow_y_scroll())
         }
-        if self.visible.is_empty() && !self.busy {
+        if self.visible.is_empty() && !self.busy && self.visual_task.is_none() {
             d = d.child(if self.s.roots.is_empty() {
                 self.t(
                     "Wählen Sie zuerst einen Ordner.",
@@ -954,6 +995,7 @@ impl Pilot {
 impl Render for Pilot {
     fn render(&mut self, w: &mut Window, cx: &mut Cx) -> impl IntoElement {
         self.ids.set(0);
+        self.update_similarity(cx);
         let mut root = row()
             .gap_0()
             .size_full()
@@ -995,6 +1037,9 @@ impl Render for Pilot {
         }
         if !self.status.is_empty() {
             d = d.child(div().text_color(self.muted()).child(self.status.clone()))
+        }
+        if self.visual_task.is_some() {
+            d = d.child(self.t("Vergleiche ähnliche Bilder …", "Comparing similar photos …"));
         }
         let body = match self.page {
             Page::Files | Page::Review => self.explorer(w, cx).into_any_element(),
