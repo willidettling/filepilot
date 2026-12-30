@@ -11,7 +11,8 @@ Extract [the portable ZIP](release/FilePilot-win-x64.zip) and open **FilePilot.e
 1. Drop a directory into the window or choose **Ordner auswählen**. Adding another location extends the collection. Remove a root in Settings to narrow the collection.
 2. Choose **Duplicates**, open **Extensions**, tick JPG and PNG, then choose **Show matches**. In **Filter**, cycle the date field to **Taken** and select **< 2020**. Files without a capture date are excluded. The supplied sample images have no capture dates, so omit that date condition when trying them.
 3. Right-click a row for details. Keep a file, set a preferred folder or start **Review photos**. A mark adds a file to review. It never deletes it.
-4. Open **Review selection** and choose **Recycle · Dry run**. Check every proposed change and the copy that will remain. Cancel to leave files untouched. Recycle Bin restoration is through Windows.
+4. Open **Review selection** and choose **Delete files …** or press **Delete**. The preview checks the files without changing them. Only ✓ rows will be recycled. Each × row explains why it will be skipped.
+5. If all copies in a group are selected, choose **Keep one per group and recheck** to remove the recommended copies from the selection. Check the paths marked **Keeping**. To choose a different copy, cancel and adjust your selection. Confirm **Move to Recycle Bin** to proceed. Restore files through the Windows Recycle Bin.
 
 See the [German handbook](docs/Handbuch.md) and [technical notes](docs/Architecture.md). In the ZIP these documents are beside the executable.
 

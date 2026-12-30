@@ -1,4 +1,9 @@
-use crate::{app::*, model::*, operations::Action, ui::*};
+use crate::{
+    app::*,
+    model::*,
+    operations::{self, Action, Skip},
+    ui::*,
+};
 use gpui::{prelude::*, *};
 use std::collections::BTreeMap;
 impl Pilot {
@@ -497,7 +502,13 @@ impl Pilot {
                     a.refresh()
                 })),
         );
-        if self.busy || self.s.marked.is_empty() {
+        if self.busy && !self.s.marked.is_empty() {
+            return d.child(self.t(
+                "Nach der Suche können Sie Dateien löschen.",
+                "Delete will be available once the scan finishes.",
+            ));
+        }
+        if self.s.marked.is_empty() {
             return d;
         }
         if self.visible.len() != self.s.marked.len() {
@@ -510,8 +521,8 @@ impl Pilot {
             .flex_wrap()
             .child(self.btn(
                 cx,
-                self.t("Papierkorb · Testlauf", "Recycle · Dry run"),
-                ACCENT,
+                self.t("Dateien löschen …", "Delete files …"),
+                DANGER,
                 |a, _, cx| a.preview(Action::Recycle, cx),
             ))
             .child(self.pick_btn(cx, self.t("Kopieren", "Copy"), Pick::Copy))
@@ -583,6 +594,51 @@ impl Pilot {
         }
         d
     }
+    pub fn skip_text(&self, reason: Skip) -> &'static str {
+        match reason {
+            Skip::AllSelected => self.t(
+                "Alle Kopien ausgewählt. Eine Kopie muss bleiben.",
+                "Every copy is selected. Keep one copy first.",
+            ),
+            Skip::MissingCopy => self.t(
+                "Keine sichere zweite Kopie gefunden. Bitte erneut suchen.",
+                "Could not verify another copy. Rescan the folders.",
+            ),
+            Skip::Protected => self.t(
+                "Geschützt. Die Datei bleibt erhalten.",
+                "Protected. This file will be kept.",
+            ),
+            Skip::Folder => self.t(
+                "Nur Dateien können bearbeitet werden.",
+                "Only files are supported.",
+            ),
+            Skip::HardLink => self.t(
+                "Mehrere Verweise auf dieselbe Datei.",
+                "Multiple links point to this file.",
+            ),
+            Skip::ReadOnly => self.t("Schreibgeschützte Datei.", "Read-only file."),
+            Skip::Online => self.t(
+                "Nur online. Zuerst offline verfügbar machen.",
+                "Online only. Make available offline first.",
+            ),
+            Skip::Sync => self.t(
+                "Cloud-Status prüfen und erneut versuchen.",
+                "Check cloud sync and try again.",
+            ),
+            Skip::Conflict => self.t(
+                "Ziel ist belegt oder ungültig.",
+                "Destination already exists or is invalid.",
+            ),
+            Skip::Access => self.t(
+                "Datei schließen und Zugriffsrechte prüfen.",
+                "Close the file and check permissions.",
+            ),
+            Skip::Changed => self.t(
+                "Datei fehlt oder wurde geändert. Erneut suchen und auswählen.",
+                "Missing or changed. Rescan and reselect the file.",
+            ),
+        }
+    }
     pub fn confirm(&self, cx: &Cx) -> Div {
         let label = match &self.action {
             Action::Recycle => self.t("In den Papierkorb verschieben", "Move to Recycle Bin"),
@@ -597,21 +653,48 @@ impl Pilot {
             Action::Copy(_) => self.t("Kopieren", "Copy"),
             _ => self.t("Verschieben / umbenennen", "Move / rename"),
         };
-        let count = self.jobs.iter().filter(|j| !j.blocked).count();
+        let deleting = self.action == Action::Recycle;
+        let count = self.jobs.iter().filter(|j| j.blocked.is_none()).count();
+        let needs_keeper = deleting
+            && self
+                .jobs
+                .iter()
+                .any(|j| j.blocked == Some(Skip::AllSelected));
         let mut d = col()
             .flex_1()
-            .child(title(self.t(
-                "Testlauf · Noch nichts geändert",
-                "Dry run · Nothing changed yet",
-            )))
+            .min_h_0()
+            .child(title(if deleting {
+                self.t("Löschen prüfen", "Review deletion")
+            } else {
+                self.t(
+                    "Testlauf · Noch nichts geändert",
+                    "Dry run · Nothing changed yet",
+                )
+            }))
             .child(format!("{label}   ·   {count} / {}", self.jobs.len()));
+        if deleting {
+            d=d.child(self.t("Noch nichts gelöscht. Nur mit ✓ markierte Dateien werden in den Papierkorb verschoben.",
+            "Nothing deleted yet. Only files marked ✓ will move to the Recycle Bin."));
+        }
+        if needs_keeper {
+            d=d.child(self.t("Alle Kopien einer Gruppe sind ausgewählt. Sie können pro Gruppe eine Kopie nach Ihrer Regel behalten oder selbst eine Datei abwählen.",
+            "All copies in a group are selected. Keep one per group using your keep rule, or go back and deselect a copy yourself."))
+                .child(row().child(self.btn(cx,self.t("Eine Kopie pro Gruppe behalten und erneut prüfen","Keep one per group and recheck"),ACCENT,|a,_,cx|{
+                    operations::keep_one_per_group(&mut a.s,&a.items,&a.groups,&a.jobs);
+                    a.jobs.clear();
+                    a.nav(Page::Review);
+                    a.preview(Action::Recycle,cx);
+                })));
+        }
+        if self.jobs.is_empty() {
+            d = d.child(self.t(
+                "Keine der ausgewählten Dateien gefunden. Bitte Ordner erneut einlesen.",
+                "No selected files found. Rescan the folders.",
+            ));
+        }
         if self.jobs.iter().any(|j| j.item.cloud) {
             d=d.child(self.t("OneDrive synchronisiert Änderungen und Löschungen auch für andere Geräte und Personen.","OneDrive may sync changes and deletions to other devices and people."))
         }
-        d = d.child(self.t(
-            "×  Übersprungen bei Schutz, Änderungen, Konflikten oder fehlender sicherer Kopie.",
-            "×  Skipped if protected, changed, conflicting or missing a safe copy.",
-        ));
         d.child(
             uniform_list(
                 "preview",
@@ -624,11 +707,13 @@ impl Pilot {
                                 .h(px(76.))
                                 .child(format!(
                                     "{}   {}",
-                                    if j.blocked { "×" } else { "✓" },
+                                    if j.blocked.is_some() { "×" } else { "✓" },
                                     j.item.path.display()
                                 ))
                                 .child(div().text_color(a.muted()).child(
-                                    if let Some(p) = &j.dest {
+                                    if let Some(reason) = j.blocked {
+                                        a.skip_text(reason).to_string()
+                                    } else if let Some(p) = &j.dest {
                                         format!("→ {}", p.display())
                                     } else if let Some(w) = &j.witness {
                                         format!(
@@ -655,7 +740,7 @@ impl Pilot {
                 .when(count > 0, |r| {
                     r.child(self.btn(
                         cx,
-                        label,
+                        format!("{label} ({count})"),
                         if self.action == Action::Recycle {
                             DANGER
                         } else {

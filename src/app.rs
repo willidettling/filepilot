@@ -637,9 +637,10 @@ impl Pilot {
                 item: self.items[i].clone(),
                 dest: Some(d.clone()),
                 witness: None,
-                blocked: self.s.safe(p)
+                blocked: (self.s.safe(p)
                     || self.s.protected.iter().any(|r| within(d, r))
-                    || self.items[i].stamp != *stamp,
+                    || self.items[i].stamp != *stamp)
+                    .then_some(operations::Skip::Protected),
             }]
         } else {
             operations::plan(&self.s, &self.items, &self.groups, &action)
@@ -668,7 +669,10 @@ impl Pilot {
         .detach()
     }
     pub fn commit(&mut self, cx: &mut Cx) {
-        if self.processing || self.page != Page::Preview {
+        if self.processing
+            || self.page != Page::Preview
+            || !self.jobs.iter().any(|job| job.blocked.is_none())
+        {
             return;
         }
         let jobs = std::mem::take(&mut self.jobs);
@@ -706,11 +710,16 @@ impl Pilot {
                                     }
                                 }
                                 a.s.marked.remove(&p);
+                                if a.action == Action::Recycle {
+                                    a.s.needs_copy.remove(&p);
+                                }
                                 a.t("Erledigt", "Done")
                             }
-                            Err(_) if j.blocked => {
+                            Err(_) if j.blocked.is_some() => {
                                 skip += 1;
-                                a.t("Übersprungen", "Skipped")
+                                j.blocked
+                                    .map(|reason| a.skip_text(reason))
+                                    .unwrap_or_else(|| a.t("Übersprungen", "Skipped"))
                             }
                             Err(_) => {
                                 failed += 1;

@@ -106,7 +106,7 @@ fn acceptance() {
     let mut jobs = plan(&restored, &items, &g, &Action::Recycle);
     assert_eq!(jobs.len(), 2);
     validate(&mut jobs, &AtomicBool::default());
-    assert!(jobs.iter().all(|j| !j.blocked));
+    assert!(jobs.iter().all(|j| j.blocked.is_none()));
     drop(jobs);
     for f in items {
         assert_eq!(platform::inspect(&f.path).unwrap().0, f.stamp)
@@ -127,13 +127,13 @@ fn group_requires_an_unchanged_independent_copy() {
     assert!(
         plan(&s, &items, &g, &Action::Recycle)
             .iter()
-            .all(|j| j.blocked)
+            .all(|j| j.blocked == Some(Skip::AllSelected))
     );
     s.undo();
     let mut jobs = plan(&s, &items, &g, &Action::Recycle);
     fs::write(&items[1].path, "changed").unwrap();
     validate(&mut jobs, &AtomicBool::default());
-    assert!(jobs[0].blocked);
+    assert!(jobs[0].blocked.is_some());
 }
 #[test]
 fn links_corruption_and_cancel() {
@@ -310,7 +310,9 @@ fn missing_keeper_after_rescan_is_still_protected() {
     let items = read(vec![d.path().to_owned()]);
     let mut s = Session::default();
     s.vote(&items[0], 5);
-    assert!(plan(&s, &items, &Groups::new(), &Action::Recycle)[0].blocked);
+    assert!(
+        plan(&s, &items, &Groups::new(), &Action::Recycle)[0].blocked == Some(Skip::MissingCopy)
+    );
 }
 #[test]
 fn saved_rules_and_exclusion() {
@@ -509,4 +511,69 @@ fn cached_prefix_is_invalidated_after_file_replacement() {
     let files = read(roots);
     assert!(files.iter().find(|f| f.path == b).unwrap().hash.is_none());
     assert_eq!(groups(&files).values().next().unwrap().len(), 2);
+}
+
+#[test]
+fn review_rechecks_all_selected_groups_and_keeps_preferred_paths() {
+    let d = tempdir().unwrap();
+    collection(d.path());
+    let items = read(vec![d.path().into()]);
+    let g = groups(&items);
+    let mut session = Session {
+        preferred: Some(d.path().join("Photos")),
+        ..Default::default()
+    };
+    for item in &items {
+        session.vote(item, 4)
+    }
+    let mut jobs = plan(&session, &items, &g, &Action::Recycle);
+    let cancel = AtomicBool::default();
+    validate(&mut jobs, &cancel);
+    assert_eq!(
+        jobs.iter()
+            .filter(|j| j.blocked == Some(Skip::AllSelected))
+            .count(),
+        5
+    );
+    keep_one_per_group(&mut session, &items, &g, &jobs);
+    assert_eq!(session.marked.len(), items.len() - 2);
+    let mut rechecked = plan(&session, &items, &g, &Action::Recycle);
+    validate(&mut rechecked, &cancel);
+    assert!(rechecked.iter().all(|j| j.blocked.is_none()));
+    let kept: Vec<_> = rechecked
+        .iter()
+        .filter_map(|j| j.witness.as_ref())
+        .collect();
+    assert_eq!(kept.len(), 3);
+    for file in kept {
+        assert!(file.path.starts_with(d.path().join("Photos")));
+        assert!(!session.marked.contains_key(&file.path));
+    }
+    for file in &items {
+        assert_eq!(platform::inspect(&file.path).unwrap().0, file.stamp)
+    }
+    session.undo();
+    assert_eq!(session.marked.len(), items.len() - 1);
+}
+
+#[test]
+fn review_explains_blocked_items_and_never_unprotects_files() {
+    let d = tempdir().unwrap();
+    let path = d.path().join("safe.txt");
+    fs::write(&path, "kept").unwrap();
+    let items = read(vec![d.path().into()]);
+    let mut session = Session::default();
+    session.vote(&items[0], 4);
+    session.protected.insert(d.path().into());
+    let mut jobs = plan(&session, &items, &Groups::new(), &Action::Recycle);
+    let cancel = AtomicBool::default();
+    validate(&mut jobs, &cancel);
+    assert_eq!(jobs[0].blocked, Some(Skip::Protected));
+    keep_one_per_group(&mut session, &items, &Groups::new(), &jobs);
+    assert!(session.safe(&path));
+    session.protected.clear();
+    let mut jobs = plan(&session, &items, &Groups::new(), &Action::Recycle);
+    fs::write(&path, "changed contents").unwrap();
+    validate(&mut jobs, &cancel);
+    assert_eq!(jobs[0].blocked, Some(Skip::Changed));
 }

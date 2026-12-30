@@ -45,7 +45,7 @@ impl Pilot {
                 a.processing = false;
                 if !a.cancel.load(Ordering::Relaxed) {
                     for j in jobs {
-                        if !j.blocked {
+                        if j.blocked.is_none() {
                             a.s.vote(&j.item, 5);
                         }
                     }
@@ -436,6 +436,11 @@ impl Pilot {
                     self.edit = Some(Edit::Query)
                 }
                 "a" if ctrl && self.page == Page::Files => self.bulk(false),
+                "delete"
+                    if self.page == Page::Review && !self.s.marked.is_empty() && !e.is_held =>
+                {
+                    self.preview(Action::Recycle, cx)
+                }
                 "escape" => {
                     self.details = false;
                     self.filters = false

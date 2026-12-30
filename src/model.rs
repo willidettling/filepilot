@@ -253,6 +253,16 @@ pub struct Decision {
     cursor: usize,
 }
 impl Session {
+    pub fn deselect(&mut self, p: &Path) {
+        if let Some(mark) = self.marked.remove(p) {
+            self.undo.push(Decision {
+                path: p.to_owned(),
+                mark: Some(mark),
+                kept: self.keep.contains(p),
+                cursor: self.cursor,
+            });
+        }
+    }
     pub fn safe(&self, p: &Path) -> bool {
         self.keep.contains(p) || self.protected.iter().any(|r| within(p, r))
     }

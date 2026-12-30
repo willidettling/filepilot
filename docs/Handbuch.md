@@ -46,7 +46,11 @@ Mausrad zum Zoomen, gedrückte linke Maustaste zum Verschieben und Doppelklick f
 
 Mit Strg und Klick wählen Sie mehrere Dateien aus. Mit Umschalttaste und Klick markieren Sie einen Bereich. Die Auswahl bleibt bei Filterwechseln erhalten. Prüfen Sie deshalb immer die **gesamte Auswahl**, auch wenn in der Dateiliste nur wenige Treffer zu sehen sind.
 
-Öffnen Sie **Auswahl prüfen**. Ein Klick auf eine ausgewählte Zeile nimmt sie heraus. Unter **Organisieren** können Sie ganze Gruppen abwählen. **Papierkorb · Testlauf** prüft, welche Dateien verschoben werden könnten. × kennzeichnet ausgelassene Dateien. Wenn alle Kopien einer Gruppe ausgewählt sind, wird die ganze Gruppe übersprungen. Nehmen Sie mindestens eine Kopie aus der Auswahl.
+Öffnen Sie **Auswahl prüfen**. Ein Klick auf eine ausgewählte Zeile nimmt sie heraus. Unter **Organisieren** können Sie ganze Gruppen abwählen.
+
+1. Wählen Sie **Dateien löschen …** oder drücken Sie **Entf**. FilePilot prüft die Auswahl, ohne Dateien zu ändern. Ein ✓ kennzeichnet die Dateien für den Papierkorb. Bei × steht der Grund, weshalb die Datei ausgelassen wird.
+2. Sind alle Kopien ausgewählt, klicken Sie auf **Eine Kopie pro Gruppe behalten und erneut prüfen**. FilePilot nimmt die empfohlene Kopie jeder vollständig ausgewählten Gruppe aus der Auswahl. Unter **Bleibt** sehen Sie den Pfad. Um selbst eine Kopie festzulegen, brechen Sie die Prüfung ab und nehmen die gewünschte Datei aus der Auswahl.
+3. Prüfen Sie die Anzahl und die Pfade. Bestätigen Sie **In den Papierkorb verschieben**.
 
 **Abbrechen** lässt alle Dateien unverändert. Erst die abschließende Schaltfläche führt den angezeigten Vorgang aus. Bei einem Stopp können frühere Schritte bereits abgeschlossen sein. Öffnen Sie **Einstellungen → Verlauf**. Verschiebungen lassen sich dort einzeln rückgängig machen. Gelöschte Dateien stellen Sie über den Windows-Papierkorb wieder her.
 

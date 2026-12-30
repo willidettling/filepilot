@@ -22,12 +22,27 @@ pub enum Action {
     Pin,
     Release,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Skip {
+    Changed,
+    Protected,
+    Folder,
+    HardLink,
+    ReadOnly,
+    Online,
+    Sync,
+    AllSelected,
+    MissingCopy,
+    Conflict,
+    Access,
+}
+
 #[derive(Clone)]
 pub struct Job {
     pub item: Item,
     pub dest: Option<PathBuf>,
     pub witness: Option<Item>,
-    pub blocked: bool,
+    pub blocked: Option<Skip>,
 }
 
 fn destination(action: &Action, f: &Item, n: usize) -> Option<PathBuf> {
@@ -74,20 +89,29 @@ pub fn plan(s: &Session, items: &[Item], groups: &Groups, action: &Action) -> Ve
         let Some((stamp, _)) = s.marked.get(&f.path) else {
             continue;
         };
-        let mut blocked = stamp != &f.stamp || f.folder || system(&f.path) || f.stamp.unsafe_link();
-        if !matches!(action, Action::Copy(_)) {
-            blocked |= s.safe(&f.path) || f.stamp.links != 1 || f.stamp.attrs & 1 != 0;
-        }
-        if matches!(action, Action::Pin | Action::Release) {
-            blocked |= !f.stamp.cloud()
-                || (*action == Action::Release
-                    && (sync_status(&f.stamp) != Some(true) || f.stamp.remote()));
+        let copy = matches!(action, Action::Copy(_));
+        let mut blocked = if stamp != &f.stamp {
+            Some(Skip::Changed)
+        } else if f.folder {
+            Some(Skip::Folder)
+        } else if system(&f.path) || f.stamp.unsafe_link() || (!copy && s.safe(&f.path)) {
+            Some(Skip::Protected)
+        } else if !copy && f.stamp.links != 1 {
+            Some(Skip::HardLink)
+        } else if !copy && f.stamp.attrs & 1 != 0 {
+            Some(Skip::ReadOnly)
+        } else if f.stamp.remote() && *action != Action::Pin {
+            Some(Skip::Online)
+        } else if (matches!(action, Action::Pin | Action::Release) && !f.stamp.cloud())
+            || (f.stamp.cloud()
+                && !copy
+                && *action != Action::Pin
+                && sync_status(&f.stamp) != Some(true))
+        {
+            Some(Skip::Sync)
         } else {
-            blocked |= f.stamp.remote();
-        }
-        if f.stamp.cloud() && !matches!(action, Action::Copy(_) | Action::Pin) {
-            blocked |= sync_status(&f.stamp) != Some(true)
-        }
+            None
+        };
         let mut witness = None;
         if matches!(action, Action::Recycle)
             && let Some(v) = f.hash.and_then(|h| groups.get(&h))
@@ -103,16 +127,19 @@ pub fn plan(s: &Session, items: &[Item], groups: &Groups, action: &Action) -> Ve
                         .cloned()
                 })
                 .clone();
-            blocked |= witness.is_none();
-        }
-        if *action == Action::Recycle && s.needs_copy.contains(&f.path) {
-            blocked |= witness.is_none()
+            if witness.is_none() {
+                blocked.get_or_insert(Skip::AllSelected);
+            }
+        } else if *action == Action::Recycle && s.needs_copy.contains(&f.path) {
+            blocked.get_or_insert(Skip::MissingCopy);
         }
         let dest = destination(action, f, jobs.len() + 1);
-        if !matches!(action, Action::Recycle | Action::Pin | Action::Release) {
-            blocked |= dest
+        if !matches!(action, Action::Recycle | Action::Pin | Action::Release)
+            && dest
                 .as_ref()
-                .is_none_or(|d| !valid_target(d) || s.protected.iter().any(|p| within(d, p)));
+                .is_none_or(|d| !valid_target(d) || s.protected.iter().any(|p| within(d, p)))
+        {
+            blocked.get_or_insert(Skip::Conflict);
         }
         jobs.push(Job {
             item: f.clone(),
@@ -122,6 +149,23 @@ pub fn plan(s: &Session, items: &[Item], groups: &Groups, action: &Action) -> Ve
         })
     }
     jobs
+}
+/// Resolve only fully selected groups from the current preview. Removing the
+/// chosen paths from the selection never changes their contents or protection.
+pub fn keep_one_per_group(s: &mut Session, items: &[Item], groups: &Groups, jobs: &[Job]) {
+    let hashes: std::collections::HashSet<_> = jobs
+        .iter()
+        .filter(|j| j.blocked == Some(Skip::AllSelected))
+        .filter_map(|j| j.item.hash)
+        .collect();
+    for h in hashes {
+        if let Some(group) = groups.get(&h)
+            && group.iter().all(|&i| s.marked.contains_key(&items[i].path))
+            && let Some(i) = s.winner(items, group)
+        {
+            s.deselect(&items[i].path);
+        }
+    }
 }
 fn valid_target(p: &Path) -> bool {
     p.is_absolute()
@@ -136,40 +180,53 @@ fn valid_target(p: &Path) -> bool {
             .filter(|d| d.exists())
             .all(|d| inspect(d).is_ok_and(|(s, _)| !s.unsafe_link() && !s.remote()))
 }
-fn verified(job: &Job, cancel: &AtomicBool) -> Result<Option<File>> {
+fn verified(job: &Job, cancel: &AtomicBool) -> Result<Option<File>, Skip> {
     let f = &job.item;
-    ensure!(
-        !job.blocked && inspect(&f.path)?.0 == f.stamp,
-        "changed or protected"
-    );
-    ensure!(
-        f.path
-            .ancestors()
-            .skip(1)
-            .all(|d| inspect(d).is_ok_and(|(s, _)| !s.unsafe_link())),
-        "link"
-    );
-    if let Some(d) = &job.dest {
-        ensure!(valid_target(d), "conflict")
+    if let Some(reason) = job.blocked {
+        return Err(reason);
+    }
+    if inspect(&f.path).map_err(|_| Skip::Access)?.0 != f.stamp {
+        return Err(Skip::Changed);
+    }
+    if !f
+        .path
+        .ancestors()
+        .skip(1)
+        .all(|d| inspect(d).is_ok_and(|(s, _)| !s.unsafe_link()))
+    {
+        return Err(Skip::Protected);
+    }
+    if let Some(d) = &job.dest
+        && !valid_target(d)
+    {
+        return Err(Skip::Conflict);
     }
     if job.dest.is_none() && !f.stamp.remote() && !f.stamp.cloud() {
-        check_delete_access(&f.path)?;
+        check_delete_access(&f.path).map_err(|_| Skip::Access)?;
     }
     if let Some(w) = &job.witness {
-        let mut source = local(&f.path, &f.stamp)?;
-        let mut other = local(&w.path, &w.stamp)?;
+        let mut source = local(&f.path, &f.stamp).map_err(|_| Skip::Access)?;
+        let mut other = local(&w.path, &w.stamp).map_err(|_| Skip::MissingCopy)?;
         let mut a = [0; 32768];
         let mut b = [0; 32768];
         loop {
-            ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
-            let n = source.read(&mut a)?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(Skip::Access);
+            }
+            let n = source.read(&mut a).map_err(|_| Skip::Access)?;
             if n == 0 {
                 break;
             }
-            other.read_exact(&mut b[..n])?;
-            ensure!(a[..n] == b[..n], "different")
+            other
+                .read_exact(&mut b[..n])
+                .map_err(|_| Skip::MissingCopy)?;
+            if a[..n] != b[..n] {
+                return Err(Skip::MissingCopy);
+            }
         }
-        ensure!(other.read(&mut b)? == 0, "different");
+        if other.read(&mut b).map_err(|_| Skip::MissingCopy)? != 0 {
+            return Err(Skip::MissingCopy);
+        }
         return Ok(Some(other));
     }
     Ok(None)
@@ -177,14 +234,22 @@ fn verified(job: &Job, cancel: &AtomicBool) -> Result<Option<File>> {
 pub fn validate(jobs: &mut [Job], cancel: &AtomicBool) {
     let mut targets = std::collections::HashSet::new();
     for j in jobs {
-        j.blocked |= verified(j, cancel).is_err()
-            || j.dest
-                .as_ref()
-                .is_some_and(|p| !targets.insert(p.to_string_lossy().to_lowercase()));
+        if cancel.load(Ordering::Relaxed) {
+            return;
+        }
+        if let Err(reason) = verified(j, cancel) {
+            j.blocked = Some(reason);
+        } else if j
+            .dest
+            .as_ref()
+            .is_some_and(|p| !targets.insert(p.to_string_lossy().to_lowercase()))
+        {
+            j.blocked = Some(Skip::Conflict);
+        }
     }
 }
 pub fn execute(action: &Action, j: &Job, cancel: &AtomicBool) -> Result<Option<Stamp>> {
-    let _guard = verified(j, cancel)?;
+    let _guard = verified(j, cancel).map_err(|reason| anyhow::anyhow!("{reason:?}"))?;
     ensure!(!cancel.load(Ordering::Relaxed), "cancelled");
     let f = &j.item;
     let p = &f.path;
